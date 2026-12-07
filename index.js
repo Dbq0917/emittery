@@ -56,25 +56,162 @@ function assertListener(listener) {
 	}
 }
 
-function getListeners({events}, eventName) {
-	return events.get(eventName);
-}
-
 const getProducerKey = eventName => isEventKeyType(eventName) ? eventName : anyProducer;
 
-function getEventProducers({producers}, eventName) {
-	return producers.get(getProducerKey(eventName));
+// Owns all mutable subscription bookkeeping: which listeners are subscribed to
+// which event name, which names have lifecycle callbacks, which names are
+// temporarily barred from buffering events, and which async iterators events
+// are fanned out to. Empty groups are dropped from the tables here and only
+// here, so no reader ever has to re-implement that rule.
+class EmitterState {
+	anyListeners = new Set();
+	#events = new Map();
+	#producers = new Map([[anyProducer, new Set()]]);
+	#lifecycles = new Map();
+	#suppressedEvents = new Set();
+
+	listenersFor(eventName) {
+		return this.#events.get(eventName);
+	}
+
+	addListener(eventName, listener) {
+		let set = this.#events.get(eventName);
+		if (!set) {
+			set = new Set();
+			this.#events.set(eventName, set);
+		}
+
+		const wasEmpty = set.size === 0;
+		const alreadyListening = set.has(listener);
+		set.add(listener);
+		return {wasEmpty, alreadyListening};
+	}
+
+	removeListener(eventName, listener) {
+		const set = this.#events.get(eventName);
+		if (!set) {
+			return {removed: false, becameEmpty: false};
+		}
+
+		const removed = set.delete(listener);
+		const becameEmpty = set.size === 0;
+		if (becameEmpty) {
+			this.#events.delete(eventName);
+		}
+
+		return {removed, becameEmpty};
+	}
+
+	deleteListeners(eventName) {
+		this.#events.delete(eventName);
+	}
+
+	listenerEntries() {
+		return this.#events.entries();
+	}
+
+	listenerValues() {
+		return this.#events.values();
+	}
+
+	clearAllListeners() {
+		for (const listeners of this.#events.values()) {
+			listeners.clear();
+		}
+
+		this.#events.clear();
+	}
+
+	producersForEvent(eventName) {
+		return this.#producers.get(getProducerKey(eventName));
+	}
+
+	ensureProducerSet(producerKey) {
+		let set = this.#producers.get(producerKey);
+		if (!set) {
+			set = new Set();
+			this.#producers.set(producerKey, set);
+		}
+
+		return set;
+	}
+
+	removeProducer(producerKey, producer) {
+		const set = this.#producers.get(producerKey);
+		if (!set) {
+			return;
+		}
+
+		set.delete(producer);
+		if (set.size === 0) {
+			this.#producers.delete(producerKey);
+		}
+	}
+
+	deleteProducerSet(producerKey) {
+		this.#producers.delete(producerKey);
+	}
+
+	producerEntries() {
+		return this.#producers.entries();
+	}
+
+	producerValues() {
+		return this.#producers.values();
+	}
+
+	lifecycleFor(eventName) {
+		return this.#lifecycles.get(eventName);
+	}
+
+	hasLifecycle(eventName) {
+		return this.#lifecycles.has(eventName);
+	}
+
+	setLifecycle(eventName, lifecycle) {
+		this.#lifecycles.set(eventName, lifecycle);
+	}
+
+	deleteLifecycle(eventName) {
+		this.#lifecycles.delete(eventName);
+	}
+
+	isEnqueueSuppressed(eventName) {
+		return this.#suppressedEvents.has(suppressAllEnqueue) || this.#suppressedEvents.has(eventName);
+	}
+
+	withSuppressedEnqueue(eventNames, function_) {
+		const keys = eventNames.some(name => !isEventKeyType(name))
+			? [suppressAllEnqueue]
+			: eventNames;
+
+		// Track only the keys we actually added, so re-entrant calls don't prematurely lift suppression.
+		const added = [];
+		for (const key of keys) {
+			if (!this.#suppressedEvents.has(key)) {
+				this.#suppressedEvents.add(key);
+				added.push(key);
+			}
+		}
+
+		try {
+			return function_();
+		} finally {
+			for (const key of added) {
+				this.#suppressedEvents.delete(key);
+			}
+		}
+	}
 }
 
 function enqueueProducers(state, eventName, eventData, hasEventData) {
-	if (isEnqueueSuppressed(state, eventName)) {
+	if (state.isEnqueueSuppressed(eventName)) {
 		return;
 	}
 
-	const {producers} = state;
-	const eventProducers = producers.get(eventName);
+	const eventProducers = state.producersForEvent(eventName);
 	// Meta events are internal bookkeeping, so they never reach "any" subscribers, just like `onAny()`.
-	const anyProducers = isMetaEvent(eventName) ? undefined : producers.get(anyProducer);
+	const anyProducers = isMetaEvent(eventName) ? undefined : state.producersForEvent(anyProducer);
 	if (!eventProducers && !anyProducers?.size) {
 		return;
 	}
@@ -142,24 +279,12 @@ function iterator(state, eventNames, {signal} = {}) {
 	};
 
 	for (const producerKey of producerKeys) {
-		let set = state.producers.get(producerKey);
-		if (!set) {
-			set = new Set();
-			state.producers.set(producerKey, set);
-		}
-
-		set.add(producer);
+		state.ensureProducerSet(producerKey).add(producer);
 	}
 
 	const removeProducer = () => {
 		for (const producerKey of producerKeys) {
-			const set = state.producers.get(producerKey);
-			if (set) {
-				set.delete(producer);
-				if (set.size === 0) {
-					state.producers.delete(producerKey);
-				}
-			}
+			state.removeProducer(producerKey, producer);
 		}
 	};
 
@@ -254,47 +379,14 @@ function defaultMethodNamesOrAssert(methodNames) {
 
 const isMetaEvent = eventName => eventName === listenerAdded || eventName === listenerRemoved;
 
-function withSuppressedEnqueue(state, eventNames, function_) {
-	const keys = eventNames.some(name => !isEventKeyType(name))
-		? [suppressAllEnqueue]
-		: eventNames;
-
-	const {suppressedEvents} = state;
-
-	// Track only the keys we actually added, so re-entrant calls don't prematurely lift suppression.
-	const added = [];
-	for (const key of keys) {
-		if (!suppressedEvents.has(key)) {
-			suppressedEvents.add(key);
-			added.push(key);
-		}
-	}
-
-	try {
-		return function_();
-	} finally {
-		for (const key of added) {
-			suppressedEvents.delete(key);
-		}
-	}
-}
-
-function isEnqueueSuppressed({suppressedEvents}, eventName) {
-	return suppressedEvents.has(suppressAllEnqueue) || suppressedEvents.has(eventName);
-}
-
-function callInitFn(state, lifecycle, listener, {eventName, set}) {
+function callInitFn(state, lifecycle, listener, eventName) {
 	try {
 		const result = lifecycle.initFn();
 		if (typeof result === 'function') {
 			lifecycle.deinitFn = result;
 		}
 	} catch (error) {
-		set.delete(listener);
-		if (set.size === 0) {
-			state.events.delete(eventName);
-		}
-
+		state.removeListener(eventName, listener);
 		throw error;
 	}
 }
@@ -312,59 +404,42 @@ const unsubscribeAction = 'unsubscribe';
 
 function transitionEventListener(state, {eventName, listener, action, swallowLifecycleError = false, removeResubscribedListener = false}) {
 	if (action === subscribeAction) {
-		let set = getListeners(state, eventName);
-		if (!set) {
-			set = new Set();
-			state.events.set(eventName, set);
-		}
+		const {wasEmpty, alreadyListening} = state.addListener(eventName, listener);
 
-		const wasEmpty = set.size === 0;
-		const alreadyListening = set.has(listener);
-		set.add(listener);
-
-		if (!isMetaEvent(eventName) && wasEmpty && !isEnqueueSuppressed(state, eventName)) {
-			const lifecycle = state.lifecycles.get(eventName);
+		if (!isMetaEvent(eventName) && wasEmpty && !state.isEnqueueSuppressed(eventName)) {
+			const lifecycle = state.lifecycleFor(eventName);
 			if (lifecycle) {
-				callInitFn(state, lifecycle, listener, {eventName, set});
+				callInitFn(state, lifecycle, listener, eventName);
 			}
 		}
 
 		return !alreadyListening;
 	}
 
-	const set = getListeners(state, eventName);
-	if (!set) {
-		return false;
+	const {removed, becameEmpty} = state.removeListener(eventName, listener);
+	if (!becameEmpty) {
+		return removed;
 	}
 
-	const removed = set.delete(listener);
-	if (set.size === 0) {
-		state.events.delete(eventName);
-
-		const lifecycle = state.lifecycles.get(eventName);
-		if (swallowLifecycleError) {
-			try {
-				callAndUnsetDeinitFn(lifecycle);
-			} catch {}
-		} else {
+	const lifecycle = state.lifecycleFor(eventName);
+	if (swallowLifecycleError) {
+		try {
 			callAndUnsetDeinitFn(lifecycle);
-		}
+		} catch {}
+	} else {
+		callAndUnsetDeinitFn(lifecycle);
+	}
 
-		if (removeResubscribedListener) {
-			// Deinit can re-subscribe the same listener; keep rollback authoritative.
-			const setAfterDeinit = getListeners(state, eventName);
-			setAfterDeinit?.delete(listener);
-			if (setAfterDeinit?.size === 0) {
-				state.events.delete(eventName);
-			}
-		}
+	if (removeResubscribedListener) {
+		// Deinit can re-subscribe the same listener; keep rollback authoritative.
+		state.removeListener(eventName, listener);
 	}
 
 	return removed;
 }
 
 function finishAndClearProducers(state, eventName) {
-	const producers = getEventProducers(state, eventName);
+	const producers = state.producersForEvent(eventName);
 	if (producers) {
 		const producerKey = getProducerKey(eventName);
 		for (const producer of producers) {
@@ -375,14 +450,14 @@ function finishAndClearProducers(state, eventName) {
 	}
 }
 
-function finishAndClearAllProducers({producers}) {
-	for (const [key, producerSet] of producers.entries()) {
+function finishAndClearAllProducers(state) {
+	for (const [key, producerSet] of state.producerEntries()) {
 		for (const producer of producerSet) {
 			producer.finish(key);
 		}
 
 		producerSet.clear();
-		producers.delete(key);
+		state.deleteProducerSet(key);
 	}
 }
 
@@ -407,13 +482,7 @@ const makeEventObject = (eventName, eventData, hasEventData) =>
 	hasEventData ? {name: eventName, data: eventData} : {name: eventName};
 
 export default class Emittery {
-	#state = {
-		anyListeners: new Set(),
-		events: new Map(),
-		producers: new Map([[anyProducer, new Set()]]),
-		lifecycles: new Map(),
-		suppressedEvents: new Set(),
-	};
+	#state = new EmitterState();
 	#metaEventsAllowed = 0;
 	#metaEventsPermitted = 0;
 
@@ -563,7 +632,7 @@ export default class Emittery {
 	}
 
 	#rollbackAddedListeners(eventNames, listener) {
-		withSuppressedEnqueue(this.#state, eventNames, () => {
+		this.#state.withSuppressedEnqueue(eventNames, () => {
 			for (const eventName of eventNames) {
 				const changed = transitionEventListener(this.#state, {
 					eventName,
@@ -797,7 +866,7 @@ export default class Emittery {
 
 		enqueueProducers(this.#state, eventName, eventData, hasEventData);
 
-		const listeners = getListeners(this.#state, eventName) ?? new Set();
+		const listeners = this.#state.listenersFor(eventName) ?? new Set();
 		const {anyListeners} = this.#state;
 		const staticListeners = [...listeners];
 		const staticAnyListeners = isMetaEvent(eventName) ? [] : [...anyListeners];
@@ -846,7 +915,7 @@ export default class Emittery {
 
 		enqueueProducers(this.#state, eventName, eventData, hasEventData);
 
-		const listeners = getListeners(this.#state, eventName) ?? new Set();
+		const listeners = this.#state.listenersFor(eventName) ?? new Set();
 		const {anyListeners} = this.#state;
 		const staticListeners = [...listeners];
 		const staticAnyListeners = isMetaEvent(eventName) ? [] : [...anyListeners];
@@ -918,7 +987,7 @@ export default class Emittery {
 
 		const shouldClearAll = eventNames.some(eventName => !isEventKeyType(eventName));
 
-		withSuppressedEnqueue(this.#state, eventNames, () => {
+		this.#state.withSuppressedEnqueue(eventNames, () => {
 			const errors = [];
 
 			try {
@@ -930,12 +999,12 @@ export default class Emittery {
 					}
 
 					if (isEventKeyType(eventName)) {
-						const set = getListeners(this.#state, eventName);
+						const set = this.#state.listenersFor(eventName);
 						const hadListeners = set?.size > 0;
 						set?.clear();
 						finishAndClearProducers(this.#state, eventName);
 
-						const lifecycle = hadListeners ? this.#state.lifecycles.get(eventName) : undefined;
+						const lifecycle = hadListeners ? this.#state.lifecycleFor(eventName) : undefined;
 						try {
 							callAndUnsetDeinitFn(lifecycle);
 						} catch (error) {
@@ -945,11 +1014,11 @@ export default class Emittery {
 						this.#state.anyListeners.clear();
 						finishAndClearAllProducers(this.#state);
 
-						for (const [eventName, listeners] of this.#state.events.entries()) {
+						for (const [eventName, listeners] of this.#state.listenerEntries()) {
 							const hadListeners = listeners.size > 0;
 							listeners.clear();
 
-							const lifecycle = hadListeners ? this.#state.lifecycles.get(eventName) : undefined;
+							const lifecycle = hadListeners ? this.#state.lifecycleFor(eventName) : undefined;
 							try {
 								callAndUnsetDeinitFn(lifecycle);
 							} catch (error) {
@@ -958,7 +1027,7 @@ export default class Emittery {
 
 							// Re-clear in case deinit re-subscribed.
 							listeners.clear();
-							this.#state.events.delete(eventName);
+							this.#state.deleteListeners(eventName);
 						}
 
 						// Re-clear in case deinit re-subscribed to onAny() or created new iterators.
@@ -969,19 +1038,15 @@ export default class Emittery {
 			} finally {
 				if (shouldClearAll) {
 					this.#state.anyListeners.clear();
-					for (const listeners of this.#state.events.values()) {
-						listeners.clear();
-					}
-
-					this.#state.events.clear();
+					this.#state.clearAllListeners();
 					finishAndClearAllProducers(this.#state);
 				} else {
 					// Final re-clear for cross-event deinit re-subscription (e.g., deinit for B re-subscribes to A).
 					for (const eventName of eventNames) {
 						if (isEventKeyType(eventName)) {
-							const set = getListeners(this.#state, eventName);
+							const set = this.#state.listenersFor(eventName);
 							set?.clear();
-							this.#state.events.delete(eventName);
+							this.#state.deleteListeners(eventName);
 							finishAndClearProducers(this.#state, eventName);
 						}
 					}
@@ -1005,17 +1070,15 @@ export default class Emittery {
 			throw new TypeError('`initFn` must be a function');
 		}
 
-		const {lifecycles} = this.#state;
-
-		if (lifecycles.has(eventName)) {
+		if (this.#state.hasLifecycle(eventName)) {
 			throw new Error('`eventName` already has an init function registered');
 		}
 
 		const lifecycle = {initFn, deinitFn: undefined};
-		lifecycles.set(eventName, lifecycle);
+		this.#state.setLifecycle(eventName, lifecycle);
 
 		// If listeners already exist, call init immediately
-		const existingListeners = getListeners(this.#state, eventName);
+		const existingListeners = this.#state.listenersFor(eventName);
 		if (existingListeners?.size > 0) {
 			try {
 				const result = initFn();
@@ -1023,7 +1086,7 @@ export default class Emittery {
 					lifecycle.deinitFn = result;
 				}
 			} catch (error) {
-				lifecycles.delete(eventName);
+				this.#state.deleteLifecycle(eventName);
 				throw error;
 			}
 		}
@@ -1032,8 +1095,8 @@ export default class Emittery {
 			try {
 				callAndUnsetDeinitFn(lifecycle);
 			} finally {
-				if (lifecycles.get(eventName) === lifecycle) {
-					lifecycles.delete(eventName);
+				if (this.#state.lifecycleFor(eventName) === lifecycle) {
+					this.#state.deleteLifecycle(eventName);
 				}
 			}
 		});
@@ -1046,9 +1109,9 @@ export default class Emittery {
 		for (const eventName of eventNames) {
 			if (isEventKeyType(eventName)) {
 				count += this.#state.anyListeners.size
-					+ (getListeners(this.#state, eventName)?.size ?? 0)
-					+ (getEventProducers(this.#state, eventName)?.size ?? 0)
-					+ (getEventProducers(this.#state)?.size ?? 0);
+					+ (this.#state.listenersFor(eventName)?.size ?? 0)
+					+ (this.#state.producersForEvent(eventName)?.size ?? 0)
+					+ (this.#state.producersForEvent()?.size ?? 0);
 
 				continue;
 			}
@@ -1059,11 +1122,11 @@ export default class Emittery {
 
 			count += this.#state.anyListeners.size;
 
-			for (const value of this.#state.events.values()) {
+			for (const value of this.#state.listenerValues()) {
 				count += value.size;
 			}
 
-			for (const value of this.#state.producers.values()) {
+			for (const value of this.#state.producerValues()) {
 				count += value.size;
 			}
 		}
